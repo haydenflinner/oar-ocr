@@ -955,9 +955,10 @@ impl HunyuanLlm {
         inputs_embeds: &Tensor,
         position_ids: &Tensor,
         causal_mask: Option<&Tensor>,
+        on_layer: &mut dyn FnMut(),
     ) -> Result<Tensor, Error> {
         Ok(self
-            .forward_with_aux(inputs_embeds, position_ids, causal_mask, &[])?
+            .forward_with_aux(inputs_embeds, position_ids, causal_mask, &[], on_layer)?
             .hidden_states)
     }
 
@@ -972,6 +973,7 @@ impl HunyuanLlm {
         position_ids: &Tensor,
         causal_mask: Option<&Tensor>,
         aux_layer_ids: &[usize],
+        on_layer: &mut dyn FnMut(),
     ) -> Result<HunyuanLlmOutput, Error> {
         use candle_core::DType;
 
@@ -991,7 +993,14 @@ impl HunyuanLlm {
             .to_dtype(DType::F32)
             .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "xdrope sin to_dtype f32", e))?;
 
-        self.forward_with_aux_prepared(inputs_embeds, &cos, &sin, causal_mask, aux_layer_ids)
+        self.forward_with_aux_prepared(
+            inputs_embeds,
+            &cos,
+            &sin,
+            causal_mask,
+            aux_layer_ids,
+            on_layer,
+        )
     }
 
     pub(crate) fn forward_with_aux_decode(
@@ -1015,7 +1024,13 @@ impl HunyuanLlm {
                 .and_then(|t| t.transpose(0, 1))
                 .and_then(|t| t.unsqueeze(1))
                 .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "decode positions", e))?;
-            return self.forward_with_aux(inputs_embeds, &positions, causal_mask, aux_layer_ids);
+            return self.forward_with_aux(
+                inputs_embeds,
+                &positions,
+                causal_mask,
+                aux_layer_ids,
+                &mut || {},
+            );
         }
         let cos = self
             .decode_cos
@@ -1031,7 +1046,14 @@ impl HunyuanLlm {
         {
             return Ok(output);
         }
-        self.forward_with_aux_prepared(inputs_embeds, &cos, &sin, causal_mask, aux_layer_ids)
+        self.forward_with_aux_prepared(
+            inputs_embeds,
+            &cos,
+            &sin,
+            causal_mask,
+            aux_layer_ids,
+            &mut || {},
+        )
     }
 
     #[cfg(feature = "cuda")]
@@ -1095,6 +1117,7 @@ impl HunyuanLlm {
         sin: &Tensor,
         causal_mask: Option<&Tensor>,
         aux_layer_ids: &[usize],
+        on_layer: &mut dyn FnMut(),
     ) -> Result<HunyuanLlmOutput, Error> {
         #[cfg(feature = "cuda")]
         {
@@ -1152,6 +1175,7 @@ impl HunyuanLlm {
             if aux_layer_ids.contains(&(index + 1)) {
                 aux.push(hidden_states.clone());
             }
+            on_layer();
         }
         let aux_hidden_states = if aux.is_empty() {
             None

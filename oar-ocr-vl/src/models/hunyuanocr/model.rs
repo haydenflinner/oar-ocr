@@ -620,6 +620,10 @@ impl HunyuanOcr {
         self.version
     }
 
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
     /// Generate OCR output for one or more images with custom instructions.
     ///
     /// Supports true GPU batching when multiple images are provided.
@@ -637,6 +641,18 @@ impl HunyuanOcr {
         instructions: &[impl AsRef<str>],
         max_new_tokens: usize,
     ) -> crate::error::BatchResult<String> {
+        self.generate_with_step(images, instructions, max_new_tokens, || {})
+    }
+
+    /// Like [`Self::generate`], but `on_step` runs between GPU-heavy chunks so
+    /// a caller can synchronize and yield the device (e.g. to a UI renderer).
+    pub fn generate_with_step(
+        &self,
+        images: &[RgbImage],
+        instructions: &[impl AsRef<str>],
+        max_new_tokens: usize,
+        mut on_step: impl FnMut(),
+    ) -> crate::error::BatchResult<String> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
@@ -650,7 +666,8 @@ impl HunyuanOcr {
             });
         }
 
-        let results = self.generate_tokens_internal(images, instructions, max_new_tokens)?;
+        let results =
+            self.generate_tokens_internal(images, instructions, max_new_tokens, &mut on_step)?;
         Ok(results
             .into_iter()
             .map(|tokens| self.decode_generated_tokens(&tokens))
@@ -678,7 +695,8 @@ impl HunyuanOcr {
                 ),
             });
         }
-        self.generate_tokens_internal(images, instructions, max_new_tokens)
+        let mut noop = || {};
+        self.generate_tokens_internal(images, instructions, max_new_tokens, &mut noop)
     }
 
     /// Internal generation implementation supporting batched inference.
@@ -687,8 +705,10 @@ impl HunyuanOcr {
         images: &[RgbImage],
         instructions: &[impl AsRef<str>],
         max_new_tokens: usize,
+        on_step: &mut dyn FnMut(),
     ) -> Result<Vec<Vec<u32>>, Error> {
         let batch_size = images.len();
+        on_step();
 
         // 1. Preprocess all images and build prompts
         let mut all_input_ids: Vec<Vec<u32>> = Vec::with_capacity(batch_size);
@@ -738,7 +758,8 @@ impl HunyuanOcr {
             let token_embeds = self.llm.embed(&input_ids_t)?;
 
             // Get vision features
-            let (image_embeds, merged_hw) = self.vision.forward(&image_inputs.pixel_values)?;
+            let (image_embeds, merged_hw) =
+                self.vision.forward(&image_inputs.pixel_values, on_step)?;
             if merged_hw
                 != (
                     image_inputs.grid_thw_merged.1,
@@ -894,6 +915,7 @@ impl HunyuanOcr {
                 &position_ids,
                 mask.as_ref(),
                 &aux_layer_ids,
+                on_step,
             )?;
             let aux = output.aux_hidden_states.ok_or_else(|| Error::Config {
                 message: "HunyuanOCR DFlash: target did not return auxiliary hidden states"
@@ -903,8 +925,9 @@ impl HunyuanOcr {
             output.hidden_states
         } else {
             self.llm
-                .forward(&inputs_embeds, &position_ids, mask.as_ref())?
+                .forward(&inputs_embeds, &position_ids, mask.as_ref(), on_step)?
         };
+        on_step();
 
         // 6. Get initial logits per sample
         let mut logits_list: Vec<Tensor> = Vec::with_capacity(batch_size);
@@ -927,6 +950,7 @@ impl HunyuanOcr {
                 initial_logits,
                 &all_input_ids[0],
                 max_new_tokens,
+                on_step,
             )?;
             return Ok(vec![tokens]);
         }
@@ -962,6 +986,7 @@ impl HunyuanOcr {
         let mut kv_len = max_seq_len;
 
         for _ in 0..max_new_tokens {
+            on_step();
             if finished.iter().all(|&f| f) {
                 break;
             }
@@ -1059,7 +1084,11 @@ impl HunyuanOcr {
                 let gen_mask =
                     create_generation_mask_if_needed(&pad_lens, kv_len, self.dtype, &self.device)
                         .map_err(|e| candle_to_ocr_inference("HunyuanOCR", "create gen mask", e))?;
-                (self.llm.forward(&embeds, &pos, gen_mask.as_ref())?, None)
+                (
+                    self.llm
+                        .forward(&embeds, &pos, gen_mask.as_ref(), &mut || {})?,
+                    None,
+                )
             };
 
             logits_list.clear();
@@ -1099,6 +1128,7 @@ impl HunyuanOcr {
         initial_logits: Tensor,
         prompt_tokens: &[u32],
         max_new_tokens: usize,
+        on_step: &mut dyn FnMut(),
     ) -> Result<Vec<u32>, Error> {
         if max_new_tokens == 0 {
             self.llm.clear_kv_cache();
@@ -1185,6 +1215,7 @@ impl HunyuanOcr {
         let mut accepted_draft_tokens = 0usize;
 
         while generated.len() < max_new_tokens {
+            on_step();
             draft_rounds += 1;
             let bonus = *generated
                 .last()
