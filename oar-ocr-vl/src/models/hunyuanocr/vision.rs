@@ -778,7 +778,11 @@ impl HunyuanVisionModel {
     /// Produce image token embeddings suitable for replacing the image-token span in the LLM input.
     ///
     /// Returned shape: (1 + Hm*(Wm+1) + 1, out_hidden=1024) where Hm/Wm are merged-grid sizes.
-    pub fn forward(&self, pixel_values: &Tensor) -> Result<(Tensor, (usize, usize)), Error> {
+    pub fn forward(
+        &self,
+        pixel_values: &Tensor,
+        on_layer: &mut dyn FnMut(),
+    ) -> Result<(Tensor, (usize, usize)), Error> {
         let (_b, _c, rh, rw) = pixel_values.dims4().map_err(|e| {
             candle_to_ocr_processing(
                 crate::error::ProcessingStage::TensorOperation,
@@ -880,6 +884,7 @@ impl HunyuanVisionModel {
                     context: format!("vit encoder layer {i} forward failed"),
                     source: Box::new(e),
                 })?;
+            on_layer();
         }
 
         // No extra token to drop now (see above). Just unbatch.
